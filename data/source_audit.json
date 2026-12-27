@@ -1,0 +1,103 @@
+{
+  "schema": "pc1317-source-audit/1",
+  "problem": "PC-001317",
+  "policy": "No hardcoded verified/confirmed booleans. Every checked_by_calculation item names a live check key executed by verify.py; manual_reading_only items are qualitative readings not recomputed from raw simulation/experimental data.",
+  "checked_by_calculation": [
+    {
+      "id": "A1",
+      "source": "arXiv:2112.10391v1 (Chen & Chen 2022, PRL 128, 025003)",
+      "location": "PDF Eqs. (16), (22), (24) vs. Fig. 2 legend (pp. 4-6)",
+      "category": "omitted_factor_of_half",
+      "finding": "Exact trapped-electron velocity-space Jacobian produces sqrt(2*eps)/2 * int_{sin^2(theta/2)}^1 dk^2 bar{Phi}/sqrt(k^2-sin^2(theta/2)). Solving the literally printed Eqs. (16)/(22)/(24) without 1/2 yields eigenvalues (0.6044, 1.8962, 3.1703), whereas including the 1/2 factor yields (1.2089, 3.7923, 6.3407), matching Fig. 2 legend (1.2, 3.8, 6.4).",
+      "verify_key": "volterra_eigenvalues"
+    },
+    {
+      "id": "A2",
+      "source": "arXiv:2112.10391v1 (Chen & Chen 2022, PRL 128, 025003)",
+      "location": "PDF Eq. (20) -> Eq. (21) vs. Fig. 1 vector EPS (pp. 4-5)",
+      "category": "algebraic_coefficient_typo",
+      "finding": "Eliminating xi from the quadratic Eq. (20) gives c_exact = pi/4 - 2 + (en/(3*ec))*(2 + en*H) - en*H. Printed Eq. (21) carries 4*en/(3*ec) instead of en/(3*ec) (factor-of-4 error). Fig. 1 magenta curve (stability2.eps) matches the exact Eq. (20) root to < 1e-3 across all 50 plotted points, whereas printed Eq. (21) diverges sharply (by up to +0.88 in eta_e at en = ec).",
+      "verify_key": "eq20_vs_stability2_eps"
+    },
+    {
+      "id": "A3",
+      "source": "arXiv:2112.10391v1 (Chen & Chen 2022, PRL 128, 025003)",
+      "location": "PDF Eq. (17) vs. Eq. (21) asymptote eta_{e,c2} ~ 1.165 (p. 4)",
+      "category": "truncation_artifact",
+      "finding": "The quadratic truncation T1(i*xi) ~ 1 - sqrt(pi)*xi + 2*xi^2 in Eq. (20) produces a spurious discriminant root eta_{e,c2}(en->0) = 1.16496544. Using exact T1(i*xi) = 1 - sqrt(pi)*xi*exp(xi^2)*erfc(xi), the en->0 marginal curve eta(xi) = 2*T1/(T1*(2*xi^2+3)-1) increases strictly monotonically from 1 to infinity with no turning point, and finite-en exact Eq. (17) thresholds diverge substantially from Eq. (20) at steep density gradients (e.g., R/Ln = 20).",
+      "verify_key": "en0_exact_monotonicity"
+    },
+    {
+      "id": "A4",
+      "source": "arXiv:2112.10391v1 (Chen & Chen 2022, PRL 128, 025003)",
+      "location": "PDF p. 2 col. 2 & SM p. 5 col. 2, pitch-angle-averaged H",
+      "category": "rounding_and_validity_scope",
+      "finding": "Exact integral_0^1 H(m) dm = c0*(2s + 1) with c0 = 0.4130692489... and 2*c0 = 0.8261384977... (printed 0.83s + 0.41 rounded to 2 d.p.). Note the unprinted LaTeX comment in e-print source had 1.65s + 0.41. At weak shear (s <= 0.3), H(m) reverses sign across trapped pitch angles, so constant-H averaging misses precession-reversal stabilization.",
+      "verify_key": "precession_c0"
+    },
+    {
+      "id": "A5",
+      "source": "arXiv:2112.10391v1 (Chen & Chen 2022, PRL 128, 025003)",
+      "location": "PDF Eqs. (11)-(13), (18), (19), (23) (pp. 3-5)",
+      "category": "exact_algebraic_check",
+      "finding": "High-frequency limit T -> (1-w)/w, Eq. (18) eta_{e,c1} and w_{cr1}, Eq. (19) marginal growth-rate slope d(gamma)/d(eta_e), Eq. (21) xi_{cr2}, Eq. (11) stationary threshold Eq. (12), and Eq. (13) threshold vanishing all pass exact SymPy/mpmath checks.",
+      "verify_key": "sympy_and_eq19"
+    },
+    {
+      "id": "A6",
+      "source": "arXiv:2112.10391v1 (Chen & Chen 2022, PRL 128, 025003)",
+      "location": "PDF p. 4 col. 2, upper wavenumber cutoff of short-wavelength CTEM",
+      "category": "cutoff_refinement",
+      "finding": "Paper states sw-CTEM extends from |k_theta*rho_i| >= 1 to |k_theta*rho_e| ~ O(1) until circulating electrons cease to be adiabatic. Computing the explicit transit-resonance crossover ky_tr*rho_s = sqrt(2*mu_m/3)/(q*R/Ln) yields ~8.2 (D) or ~5.8 (H) at q=2, R/Ln=3, substantially below ky_FLR*rho_s = sqrt(mu_m) ~ 60.6 (D) or 42.9 (H).",
+      "verify_key": "transit_vs_flr_cutoff"
+    },
+    {
+      "id": "A7",
+      "source": "Choudhary et al. (2025), Nucl. Fusion 65, 086006, doi:10.1088/1741-4326/ade816",
+      "location": "Sec. 3.1, 3.1.1, 3.2 (a/rho_s = 40.84, k_theta*rho_s at n=10, 17, 30)",
+      "category": "parameter_consistency_check",
+      "finding": "From R0=40 cm, a=26 cm, B0=3 kG, Te=350 eV, hydrogen mass, s0=0.83, q(s0)=2.2654: calculated a/rho_s = 40.82 (printed 40.84) and k_theta*rho_s = n*q/(s0*a/rho_s) gives 0.668 (n=10, printed 0.67), 1.136 (n=17, printed 1.14), and 2.005 (n=30, printed 2.0).",
+      "verify_key": "ltx_geometry_check"
+    },
+    {
+      "id": "A8",
+      "source": "Sun et al. (2026), Nucl. Fusion 66, 066026, doi:10.1088/1741-4326/ae6d14",
+      "location": "Sec. 2, Table 1 (t=4.32 s and t=4.37 s, shot #138384)",
+      "category": "parameter_consistency_check",
+      "finding": "Angioni collisionality formula nu_eff = 0.1*Z_eff*R*n_e/T_e^2 with R=1.85 m reproduces printed nu_eff to < 0.6%: 1.133 vs 1.13 (t=4.32 s) and 2.424 vs 2.41 (t=4.37 s). Ratios (R/L_Te)/(R/L_ne) from rounded Table 1 values are 3.044 vs printed 3.11 (2.1% rounding gap) and 4.238 vs printed 4.28 (1.0% rounding gap).",
+      "verify_key": "east_table1_check"
+    }
+  ],
+  "manual_reading_only": [
+    {
+      "id": "M1",
+      "source": "arXiv:2112.10391v1 (Chen & Chen 2022, PRL 128, 025003)",
+      "location": "PDF pp. 2-3, Eqs. (3)-(10), (14)-(15) nonlinear bounce-kinetic isomorphism",
+      "reason": "Analytical derivation of Eqs. (6)-(10) and Eq. (15) from Refs. [2, 20, 29] was read and checked structurally (limits and scalings); full gyrokinetic Poisson-bracket algebra for arbitrary b_i and finite orbit width Q was not independently re-derived from raw 5D particle trajectories."
+    },
+    {
+      "id": "M2",
+      "source": "Choudhary et al. (2025), Nucl. Fusion 65, 086006, doi:10.1088/1741-4326/ade816",
+      "location": "Sec. 3.3, Figs. 5-13 (ORB5 global nonlinear results, mean ZF shear ~ 0.5)",
+      "reason": "Open-access HTML text read directly; raw ORB5 particle-in-cell output data, CHEASE MHD equilibrium files, and unbinned time series are not publicly distributed and were not re-simulated."
+    },
+    {
+      "id": "M3",
+      "source": "Sun et al. (2026), Nucl. Fusion 66, 066026, doi:10.1088/1741-4326/ae6d14",
+      "location": "Secs. 2-5, Figs. 1-8 (EAST #138384 PCR/CO2-CTS diagnostics and TGLF SAT1 scans)",
+      "reason": "Open-access HTML text read directly; raw PCR/CO2-CTS diagnostic signals, full radial profiles (including R/L_Ti and q(rho)), and TGLF input files are not included in the publication."
+    },
+    {
+      "id": "M4",
+      "source": "Waltz et al. (1997, Phys. Plasmas 4, 2482) & (1998, Phys. Plasmas 5, 1784); Petty et al. (2002, Phys. Plasmas 9, 128); Dannert & Jenko (2005, Phys. Plasmas 12, 072309); Xiao & Lin (2009, PRL 103, 085004); Coppi & Rewoldt (1974, PRL 33, 1329); Adam, Tang & Rutherford (1976, Phys. Fluids 19, 561); Angioni et al. (2003, PRL 90, 205003)",
+      "location": "Bibliographic metadata verified via Crossref API",
+      "reason": "Subscription-walled full texts were not downloaded; only established definitions/formulas (Waltz quench rule, Angioni nu_eff, standard linear TEM/UM physics) verified via Crossref metadata and cited in card sources were referenced."
+    },
+    {
+      "id": "M5",
+      "source": "arXiv:2112.10391v1 vs. Phys. Rev. Lett. 128, 025003 (2022)",
+      "location": "Version comparison note",
+      "reason": "Only arXiv:2112.10391v1 (single arXiv version) is publicly accessible; published PRL 128, 025003 metadata was verified via Crossref (CC BY 4.0) without re-opening the typeset APS PDF, so equation-number citations strictly refer to PDF-printed equation numbers of arXiv:2112.10391v1."
+    }
+  ]
+}

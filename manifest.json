@@ -1,0 +1,74 @@
+{
+  "files": {
+    "CITATION.cff": {
+      "bytes": 687,
+      "sha256": "84b9387524969ea6caf4a5a6b7f092ae600c88f25c1d33386b76d13d1eaf686b"
+    },
+    "LICENSE": {
+      "bytes": 803,
+      "sha256": "8f808691a2d962690c16d94f6be6cf3e4c899a2b1504cc8f3ecdd51e74580eff"
+    },
+    "README.md": {
+      "bytes": 6604,
+      "sha256": "e1a7ff42a0bdac33fd84e6248479f4c53e2e02172aec20dde421cd46e57f0d73"
+    },
+    "check_output.txt": {
+      "bytes": 1303,
+      "sha256": "c006ba265a569cae6f0dfba7177f265bdded45c0168c3dc247223265e26b9832"
+    },
+    "cpp/tem_dispersion.cpp": {
+      "bytes": 52916,
+      "sha256": "373f4252fdb23a7ae2e97a2bb2030a04989da258b9995eba42e27ab1fc4ff68f"
+    },
+    "data/certificates.json": {
+      "bytes": 8393,
+      "sha256": "f156502dadf5ff580ff8a5903173e3644b30ddb76172e604c9b235066feba284"
+    },
+    "data/cpp_tem_results.json": {
+      "bytes": 81567,
+      "sha256": "5bfdc6e6d781659585891a47f4b011150bc9001a3b35c2aa434788df7ac99482"
+    },
+    "data/source_audit.json": {
+      "bytes": 7935,
+      "sha256": "3371a11f8a8de76be2de6982f42257f60a46122bb7617c5c25e11a975ff4fbb1"
+    },
+    "data/stability2_eps_points.json": {
+      "bytes": 7298,
+      "sha256": "be4e47cfdf4c258483bba1b22b45748066d4453e30fd1b7614309831a88035be"
+    },
+    "log.md": {
+      "bytes": 5173,
+      "sha256": "95153015177b4a509e1fb6b4e3906979aa5120ecf1fae9d2e3ec82f42f10a452"
+    },
+    "proof.md": {
+      "bytes": 19027,
+      "sha256": "8e10e41d533c68940a8d0cdef456e5c8001e69a693d2d582950325a6e1658198"
+    },
+    "scripts/build_certificates.py": {
+      "bytes": 22539,
+      "sha256": "9d9ac37862dd334c9c5779ee87e66f8607a8fc73faa295462cfbe912712d2fd2"
+    },
+    "summary.json": {
+      "bytes": 688,
+      "sha256": "0dbb7b2e45abb765cc0576bfbcb1c02c2ea1cfa457f8b44f0870e37a926c4bbd"
+    },
+    "tamper_test.py": {
+      "bytes": 8176,
+      "sha256": "d7a56fba39e6069ca4e32d3f5e7b5177724c6997bbf1892ef95750df4f1174b1"
+    },
+    "trace/events.jsonl": {
+      "bytes": 79185,
+      "sha256": "8a531fb520c098d08e88ea1046e30b77826999a5459ee0bace3124f499bf3c0e"
+    },
+    "verify.py": {
+      "bytes": 23622,
+      "sha256": "dc828d20a1f9c3c9f23abeff133cd04165c25e3d9aee0cb8f389d12170f7465a"
+    },
+    "verify.sh": {
+      "bytes": 163,
+      "sha256": "07600eee70a9676aa3e48708ffe3127d59f472a592a20f95457a67a5bb974323"
+    }
+  },
+  "problem": "PC-001317",
+  "schema": "pc-manifest/1"
+}
