@@ -186,6 +186,10 @@ def run_verification(
     found_modes_total = 0
     for sk in spectra_keys:
         blk = cpp[sk]
+        ps = blk["params"]
+        s_mu = math.sqrt(ps["mu_mass"])
+        ky_te_lo, ky_etg_lo = 0.12 * s_mu, 0.25 * s_mu
+        max_swtem, max_temetg, max_comb = 0.0, 0.0, 0.0
         for m in blk["modes"]:
             if not m["found"]:
                 continue
@@ -193,11 +197,32 @@ def run_verification(
             if m["rel_res"] > 1e-7:
                 raise AssertionError(f"Dispersion residual too large in {sk} ky={m['ky']}: {m['rel_res']}")
             max_rel_res = max(max_rel_res, m["rel_res"])
+            # Trapped + passing flux decomposition identity
+            if abs((m["Gamma_te"] + m["Gamma_pe"]) - m["Gamma_e"]) > 1e-8 * max(1.0, abs(m["Gamma_e"])):
+                raise AssertionError(f"Trapped+passing Gamma mismatch in {sk} ky={m['ky']}")
+            if abs((m["Qe_te"] + m["Qe_pe"]) - m["Qe"]) > 1e-8 * max(1.0, abs(m["Qe"])):
+                raise AssertionError(f"Trapped+passing Qe mismatch in {sk} ky={m['ky']}")
             gs = abs(m["Gamma_e"]) + abs(m["Gamma_i"])
             ambi = abs(m["Gamma_e"] - m["Gamma_i"]) / gs if gs > 1e-14 else 0.0
             if ambi > 1e-7 or abs(ambi - m["ambi_err"]) > 1e-6:
                 raise AssertionError(f"Ambipolarity violation in {sk} ky={m['ky']}: ambi={ambi:.3e}")
             max_ambi_err = max(max_ambi_err, ambi)
+            # Signed single-mode chi_e/chi_i definition consistency (allow 1e-4 for 4-d.p. JSON-printed params)
+            if abs(m["Qi"]) > 1e-12 and ps["R_LTe"] > 1e-12 and ps["R_LTi"] > 1e-12:
+                cr_ref = (ps["R_LTi"] / (ps["tau"] * ps["R_LTe"])) * (m["Qe"] / m["Qi"])
+                if abs(m["chi_e_over_chi_i"] - cr_ref) > 1e-4 * max(1.0, abs(cr_ref)):
+                    raise AssertionError(f"Single-mode chi_e_over_chi_i mismatch in {sk} ky={m['ky']}")
+            if 1.0 <= m["ky"] < ky_te_lo:
+                max_swtem = max(max_swtem, m["gamma"])
+            if ky_te_lo <= m["ky"] < ky_etg_lo:
+                max_temetg = max(max_temetg, m["gamma"])
+            if 1.0 <= m["ky"] <= 15.0:
+                max_comb = max(max_comb, m["gamma"])
+        sm = blk["summary"]
+        if (abs(sm["gamma_max_swtem"] - max_swtem) > 1e-5 * max(1.0, max_swtem)
+                or abs(sm["gamma_max_temetg"] - max_temetg) > 1e-5 * max(1.0, max_temetg)
+                or abs(sm["gamma_max_comb_1_15"] - max_comb) > 1e-5 * max(1.0, max_comb)):
+            raise AssertionError(f"Band separation summary mismatch in {sk}")
 
     # 4b. Independent 40-dps mpmath cross-check of Chen & Chen (2022) Eq. (17) roots in C++ output
     def Z_mp(z):
@@ -237,6 +262,49 @@ def run_verification(
     high_surv = [r["survival_ratio"] for r in dc_rows if r["ky"] >= 4.0]
     if not (low_surv and high_surv and min(high_surv) > max(low_surv)):
         raise AssertionError("Collisional decoupling violated: high-ky survival must exceed low-ky survival")
+
+    # 4d. Signed Waltz quench ratios & zero-crossing check
+    wq = cpp["waltz_quench_curve"]
+    wq_meta = cpp["waltz_quench_meta"]
+    quench_chi_ratio_gE1 = None
+    for row in wq:
+        for num_k, den_k, rat_k in [
+            ("chi_e_iso", "chi_i_iso", "chi_e_over_chi_i_iso"),
+            ("chi_e_swtem_iso", "chi_i_swtem_iso", "chi_e_over_chi_i_swtem_iso"),
+            ("chi_e_temetg_iso", "chi_i_temetg_iso", "chi_e_over_chi_i_temetg_iso"),
+            ("chi_e_cond32_iso", "chi_i_cond32_iso", "chi_e_over_chi_i_cond32_iso"),
+            ("chi_e_cond52_iso", "chi_i_cond52_iso", "chi_e_over_chi_i_cond52_iso"),
+        ]:
+            if abs(row[den_k]) > 1e-12:
+                ref_r = row[num_k] / row[den_k]
+                if abs(row[rat_k] - ref_r) > 1e-4 * max(1.0, abs(ref_r)):
+                    raise AssertionError(f"Signed quench ratio mismatch {rat_k} at gE={row['gE_over_gITG']}: {row[rat_k]} vs {ref_r}")
+        if abs(row["gE_over_gITG"] - 1.0) < 1e-6:
+            quench_chi_ratio_gE1 = float(row["chi_e_over_chi_i_iso"])
+            if not (row["chi_i_iso"] < 0.0 and quench_chi_ratio_gE1 < -100.0):
+                raise AssertionError(f"Expected negative signed chi_e/chi_i near -123 at gE=1, got {quench_chi_ratio_gE1}")
+    if quench_chi_ratio_gE1 is None:
+        raise AssertionError("Missing gE_over_gITG=1.0 row in waltz_quench_curve")
+    if not (0.75 < wq_meta["gE_star_over_gITG"] < 1.0):
+        raise AssertionError(f"Invalid chi_i_iso zero-crossing gE_star_over_gITG: {wq_meta['gE_star_over_gITG']}")
+
+    # 4e. Mode response ablation & s_hat=2.5 quadrature-doubling audit
+    abl = cpp["mode_response_ablation"]["baseline_itg_tem_etg"]
+    abl_by_ky = {round(r["ky"], 2): r for r in abl}
+    for ky_chk in (8.0, 10.0, 14.0):
+        if ky_chk not in abl_by_ky:
+            raise AssertionError(f"Missing ablation entry ky={ky_chk}")
+        rr = abl_by_ky[ky_chk]
+        if abs((rr["Qe_te_frac"] + rr["Qe_pe_frac"]) - 1.0) > 1e-5:
+            raise AssertionError(f"Ablation Qe fraction sum != 1 at ky={ky_chk}")
+    sh25 = cpp["shat25_audit"]
+    cand = sh25["candidate_ky025_w"]
+    if cand["graded_qs4_rel_res"] < 0.1:
+        raise AssertionError(f"Unexpectedly small s_hat=2.5 candidate residual: {cand['graded_qs4_rel_res']}")
+    if abs(cand["ion_G0_qs1_re"] - cand["ion_G0_qs4_re"]) > 1e-3 or abs(cand["ion_G0_qs1_im"] - cand["ion_G0_qs4_im"]) > 1e-3:
+        raise AssertionError("Graded v_perp quadrature failed convergence check at s_hat=2.5, ky=0.25")
+    if sh25["total_low_ky_roots_found"] != 0:
+        raise AssertionError(f"Unexpected low-ky root(s) at s_hat=2.5: {sh25['total_low_ky_roots_found']}")
 
     # 5. Live SymPy exact algebraic proofs (with explicit locals)
     en, ec, H, eta, w, tau, eps_s, lam0 = sp.symbols("en ec H eta w tau eps_s lam0", positive=True, real=True)
@@ -476,9 +544,15 @@ def run_verification(
         "manifest_files_ok": manifest_files_ok,
         "max_ambi_err": float(f"{max_ambi_err:.3e}"),
         "max_disp_rel_res": float(f"{max_rel_res:.3e}"),
-        "mix_gamma_sw_over_low": round(float(mix_s["gamma_sw_over_low"]), 6),
+        "mix_gamma_comb_1_15_over_low": round(float(mix_s["gamma_comb_1_15_over_low"]), 6),
+        "mix_gamma_swtem_over_low": round(float(mix_s["gamma_swtem_over_low"]), 6),
+        "mix_gamma_temetg_over_low": round(float(mix_s["gamma_temetg_over_low"]), 6),
         "problem": "PC-001317",
+        "quench_chi_ratio_gE1": round(quench_chi_ratio_gE1, 4),
+        "quench_gE_star_over_gITG": round(float(wq_meta["gE_star_over_gITG"]), 6),
         "scope": "partial result",
+        "shat25_low_ky_roots": int(sh25["total_low_ky_roots_found"]),
+        "shat25_wrev_rel_res_qs4": round(float(cand["graded_qs4_rel_res"]), 6),
         "sympy_identities_ok": len(sym_checks),
         "volterra_lambda0_corrected": round(corr_eigs[0], 6),
     }

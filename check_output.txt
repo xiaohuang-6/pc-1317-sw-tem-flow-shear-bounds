@@ -10,14 +10,20 @@ PC-1317 VERIFICATION PASSED
   eq19_slope_ratio: 1.00000006
   eq20_max_err_vs_eps: 1.085e-07
   eq21_max_err_vs_eps: 0.879629
-  found_modes_total: 143
+  found_modes_total: 141
   lorentz_mu0: 0.743919
   manifest_files_ok: 17
-  max_ambi_err: 2.643e-08
-  max_disp_rel_res: 4.711e-12
-  mix_gamma_sw_over_low: 39.627576
+  max_ambi_err: 8.823e-10
+  max_disp_rel_res: 3.818e-12
+  mix_gamma_comb_1_15_over_low: 39.625938
+  mix_gamma_swtem_over_low: 11.826959
+  mix_gamma_temetg_over_low: 39.625938
   problem: PC-001317
+  quench_chi_ratio_gE1: -123.1333
+  quench_gE_star_over_gITG: 0.993675
   scope: partial result
+  shat25_low_ky_roots: 0
+  shat25_wrev_rel_res_qs4: 0.364865
   sympy_identities_ok: 8
   volterra_lambda0_corrected: 1.208851
-SUMMARY_JSON={"arb_80dps_certs_ok": 13, "audit_checked_by_calculation": 8, "audit_manual_reading_only": 5, "c0_precession": 0.4130692489, "cpp_ellip_max_err": 4.486e-16, "cpp_faddeeva_max_err": 5.551e-16, "cpp_gamma0_max_err": 1.282e-15, "cpp_live_byte_identical": true, "eq19_slope_ratio": 1.00000006, "eq20_max_err_vs_eps": 1.085e-07, "eq21_max_err_vs_eps": 0.879629, "found_modes_total": 143, "lorentz_mu0": 0.743919, "manifest_files_ok": 17, "max_ambi_err": 2.643e-08, "max_disp_rel_res": 4.711e-12, "mix_gamma_sw_over_low": 39.627576, "problem": "PC-001317", "scope": "partial result", "sympy_identities_ok": 8, "volterra_lambda0_corrected": 1.208851}
+SUMMARY_JSON={"arb_80dps_certs_ok": 13, "audit_checked_by_calculation": 8, "audit_manual_reading_only": 5, "c0_precession": 0.4130692489, "cpp_ellip_max_err": 4.486e-16, "cpp_faddeeva_max_err": 5.551e-16, "cpp_gamma0_max_err": 1.282e-15, "cpp_live_byte_identical": true, "eq19_slope_ratio": 1.00000006, "eq20_max_err_vs_eps": 1.085e-07, "eq21_max_err_vs_eps": 0.879629, "found_modes_total": 141, "lorentz_mu0": 0.743919, "manifest_files_ok": 17, "max_ambi_err": 8.823e-10, "max_disp_rel_res": 3.818e-12, "mix_gamma_comb_1_15_over_low": 39.625938, "mix_gamma_swtem_over_low": 11.826959, "mix_gamma_temetg_over_low": 39.625938, "problem": "PC-001317", "quench_chi_ratio_gE1": -123.1333, "quench_gE_star_over_gITG": 0.993675, "scope": "partial result", "shat25_low_ky_roots": 0, "shat25_wrev_rel_res_qs4": 0.364865, "sympy_identities_ok": 8, "volterra_lambda0_corrected": 1.208851}

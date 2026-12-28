@@ -295,6 +295,7 @@ struct Params {
     bool use_flr_geom = true;// include <theta^2> and <G> from Phi_0(theta)=1+cos(theta)
     bool adiabatic_ions = false;
     bool adiabatic_pe = false;
+    bool disable_te = false;   // if true, set f_t = 0 (passing-electron + ion ablation)
     bool small_eps_ft = false; // if true, use sqrt(2*eps) to match 2112.10391v1 Eq. (17)
     double lambda0_cc = 1.2;   // used only in te_mode==0
     double H_override = -1.0;  // if > 0, override H(m) with constant
@@ -363,21 +364,62 @@ std::pair<cd, cd> vpar_integrals(cd w_eff, double d2, double kp, cd c0, cd c1) {
 //   G2 = < v^2 * J0^2(...) * (w - w_*^T) / (w - w_d - k_par*v_t*v_par) >
 // where v^2 = v_par^2 + u (u = v_perp^2), w_d = d_coeff * (2*v_par^2 + u),
 // w_*^T = w_star * (1 + eta*(v_par^2 + u - 1.5)).
+// Includes singularity-graded subdivision around the v_perp branch-point
+// u_crit = w_r/d_coeff + k_par^2*v_t^2/(8*d_coeff^2) (and u_0 = w_r/d_coeff)
+// so near-real-axis evaluations (small Im(w)) converge accurately under refinement.
 SpeciesMoments magnetized_2d_response(
-    cd w, double b_perp, double w_star, double eta, double d_coeff, double kp_vt) {
-    // Choose adaptive composite Gauss-Legendre in v_perp in [0, 7.0] resolving J_0(sqrt(2b)*v_perp)
+    cd w, double b_perp, double w_star, double eta, double d_coeff, double kp_vt,
+    int quad_scale = 1) {
+    const double vp_max = 7.0;
     double k_rho = std::sqrt(2.0 * std::max(0.0, b_perp));
-    double max_arg = k_rho * 7.0;
-    int n_panels = std::max(2, static_cast<int>(std::ceil(max_arg / 4.0)));
-    n_panels = std::min(n_panels, 48);
-    int n_per = (b_perp < 2.0) ? 16 : 12;
+    double max_arg = k_rho * vp_max;
+    int n_panels = std::max(2, static_cast<int>(std::ceil(max_arg / 4.0))) * quad_scale;
+    n_panels = std::min(n_panels, 192);
+    int n_per = ((b_perp < 2.0) ? 16 : 12) * quad_scale;
+    n_per = std::min(n_per, 32);
     QuadRule qref = gauss_legendre(n_per, 0.0, 1.0);
 
+    // Build sorted panel breakpoints in [0, vp_max]
+    std::vector<double> breaks;
+    breaks.reserve(n_panels + 64);
+    for (int p = 0; p <= n_panels; ++p) {
+        breaks.push_back(vp_max * static_cast<double>(p) / static_cast<double>(n_panels));
+    }
+    if (std::abs(d_coeff) > 1e-13) {
+        auto add_cluster = [&](double u_star, double scale_du) {
+            if (u_star <= 0.0 || u_star >= vp_max * vp_max) return;
+            double vc = std::sqrt(u_star);
+            breaks.push_back(vc);
+            double du_loc = std::max(1e-12, scale_du);
+            double h0 = std::sqrt(u_star + du_loc) - vc;
+            if (h0 <= 0.0 || h0 >= 0.4) return;
+            double h = std::max(1e-7, h0);
+            while (h < 0.5) {
+                if (vc - h > 0.0) breaks.push_back(vc - h);
+                if (vc + h < vp_max) breaks.push_back(vc + h);
+                h *= 3.0;
+            }
+        };
+        double wi_abs = std::max(std::abs(w.imag()), 1e-12);
+        double u_crit = w.real() / d_coeff + (kp_vt * kp_vt) / (8.0 * d_coeff * d_coeff);
+        add_cluster(u_crit, wi_abs / std::abs(d_coeff));
+        double u_0 = w.real() / d_coeff;
+        if (std::abs(kp_vt) < 0.5 * std::abs(d_coeff)) {
+            add_cluster(u_0, wi_abs / std::abs(d_coeff));
+        }
+    }
+    std::sort(breaks.begin(), breaks.end());
+    std::vector<double> buniq;
+    buniq.reserve(breaks.size());
+    for (double x : breaks) {
+        if (buniq.empty() || x - buniq.back() > 1e-11) buniq.push_back(x);
+    }
+    if (buniq.back() < vp_max) buniq.push_back(vp_max);
+
     cd G0(0.0, 0.0), G2(0.0, 0.0);
-    double vp_max = 7.0;
-    double dvp = vp_max / static_cast<double>(n_panels);
-    for (int p = 0; p < n_panels; ++p) {
-        double a = p * dvp;
+    for (size_t p = 0; p + 1 < buniq.size(); ++p) {
+        double a = buniq[p];
+        double dvp = buniq[p + 1] - a;
         for (int i = 0; i < n_per; ++i) {
             double vp = a + dvp * qref.x[i];
             double wv = dvp * qref.w[i];
@@ -395,8 +437,6 @@ SpeciesMoments magnetized_2d_response(
             auto [i0_part, i2_part] = vpar_integrals(w_eff, d2, kp_vt, c0, c1);
             G0 += weight * (i0_part + i2_part);
             // For G2, multiply numerator by (u + t^2) = u*c0 + (c0 + u*c1)*t^2 + c1*t^4
-            // Exact t^4 integral via t^4 = -d2^{-1} t^2 (A t^2 + B t + C - B t - C):
-            // Simpler & exact: get I0, I2, I4 for 1/(A t^2 + B t + C)!
             cd I0_u(0.0, 0.0), I2_u(0.0, 0.0), I4_u(0.0, 0.0);
             if (std::abs(d2) < 1e-13) {
                 if (std::abs(kp_vt) < 1e-13) {
@@ -409,8 +449,6 @@ SpeciesMoments magnetized_2d_response(
                     double invk = -1.0 / kp_vt;
                     I0_u = invk * Z;
                     I2_u = invk * (zeta + zeta * zeta * Z);
-                    // t^4/(t-zeta) = t^3 + zeta*t^2 + zeta^2*t + zeta^3 + zeta^4/(t-zeta)
-                    // Gaussian moments: <1>=1, <t^2>=1/2, <t>=<t^3>=0
                     I4_u = invk * (0.5 * zeta + zeta * zeta * zeta + zeta * zeta * zeta * zeta * Z);
                 }
             } else {
@@ -432,7 +470,6 @@ SpeciesMoments magnetized_2d_response(
                 } else {
                     I0_u = (Z1 - Z2) / (A * dr);
                     I2_u = (1.0 + (r1 * r1 * Z1 - r2 * r2 * Z2) / dr) / A;
-                    // t^4/((t-r1)(t-r2)) = t^2 + (r1+r2)t + (r1^2+r1*r2+r2^2) + (r1^4/(t-r1) - r2^4/(t-r2))/(r1-r2)
                     cd r1_4 = r1 * r1 * r1 * r1;
                     cd r2_4 = r2 * r2 * r2 * r2;
                     I4_u = (0.5 + (r1 * r1 + r1 * r2 + r2 * r2) + (r1_4 * Z1 - r2_4 * Z2) / dr) / A;
@@ -537,9 +574,11 @@ LorentzGrid build_lorentz_grid(int N = 32, const BounceTable& bt = BounceTable()
     return lg;
 }
 
-// Trapped-electron response moments (G0, G2) with exact energy integral (speed v in [0, 6.5])
+// Trapped-electron response moments (G0, G2) with exact energy integral (speed v in [0, 5.5])
 SpeciesMoments trapped_electron_response(
-    cd w, double ky, const Params& p, const BounceTable& bt, const LorentzGrid& lg) {
+    cd w, double ky, const Params& p, const BounceTable& bt, const LorentzGrid& lg,
+    int quad_scale = 1) {
+    if (p.disable_te) return {{0.0, 0.0}, {0.0, 0.0}};
     double f_t_raw = p.small_eps_ft ? std::sqrt(2.0 * p.eps) : std::sqrt(2.0 * p.eps / (1.0 + p.eps));
     double lam = (p.te_mode == 0) ? p.lambda0_cc : BounceTable::LAMBDA_PHI0;
     double f_t = f_t_raw / lam;
@@ -548,9 +587,13 @@ SpeciesMoments trapped_electron_response(
     double flr_e = gamma0(b_e);
 
     // Energy integral: (4/sqrt(pi)) int_0^inf v^2 exp(-v^2) * f(v^2) dv
-    // Note: speed v in [0, 6.0], composite Gauss-Legendre handles v^{-3} collisionality cleanly near v->0!
-    static const QuadRule qv1 = gauss_legendre(24, 0.0, 1.2);
-    static const QuadRule qv2 = gauss_legendre(28, 1.2, 5.5);
+    // Composite Gauss-Legendre handles v^{-3} collisionality cleanly near v->0.
+    static const QuadRule qv1_1 = gauss_legendre(24, 0.0, 1.2);
+    static const QuadRule qv2_1 = gauss_legendre(28, 1.2, 5.5);
+    static const QuadRule qv1_2 = gauss_legendre(48, 0.0, 1.2);
+    static const QuadRule qv2_2 = gauss_legendre(56, 1.2, 5.5);
+    const QuadRule& qv1 = (quad_scale >= 2) ? qv1_2 : qv1_1;
+    const QuadRule& qv2 = (quad_scale >= 2) ? qv2_2 : qv2_1;
 
     double w_star_e = ky * p.R_Ln;
     double eta_e = (p.R_Ln > 1e-12) ? (p.R_LTe / p.R_Ln) : 0.0;
@@ -609,17 +652,22 @@ struct EvalResult {
     SpeciesMoments te;
     SpeciesMoments pe;
     double Gamma_e = 0.0;
+    double Gamma_te = 0.0;
+    double Gamma_pe = 0.0;
     double Gamma_i = 0.0;
     double Qe = 0.0;
+    double Qe_te = 0.0;
+    double Qe_pe = 0.0;
     double Qi = 0.0;
     double ambipolar_rel_err = 0.0;
 };
 
-EvalResult eval_dispersion(cd w, double ky, const Params& p, const BounceTable& bt, const LorentzGrid& lg) {
+EvalResult eval_dispersion(cd w, double ky, const Params& p, const BounceTable& bt, const LorentzGrid& lg,
+                           int quad_scale = 1) {
     EvalResult res;
     double f_t_raw = p.small_eps_ft ? std::sqrt(2.0 * p.eps) : std::sqrt(2.0 * p.eps / (1.0 + p.eps));
     double lam = (p.te_mode == 0) ? p.lambda0_cc : BounceTable::LAMBDA_PHI0;
-    double f_t = f_t_raw / lam;
+    double f_t = p.disable_te ? 0.0 : (f_t_raw / lam);
 
     double f_perp = p.use_flr_geom ? (1.0 + p.s_hat * p.s_hat * bt.avg_th2) : 1.0;
     double G_geom = p.use_flr_geom ? (bt.avg_cos + p.s_hat * bt.avg_th_sin) : 1.0;
@@ -632,11 +680,11 @@ EvalResult eval_dispersion(cd w, double ky, const Params& p, const BounceTable& 
         double eta_i = (p.R_Ln > 1e-12) ? (p.R_LTi / p.R_Ln) : 0.0;
         double d_i = -(ky / p.tau) * G_geom;
         double kp_vti = kpar_R * std::sqrt(2.0 / p.tau);
-        res.ion = magnetized_2d_response(w, b_i, w_star_i, eta_i, d_i, kp_vti);
+        res.ion = magnetized_2d_response(w, b_i, w_star_i, eta_i, d_i, kp_vti, quad_scale);
     }
 
     // Trapped electrons:
-    res.te = trapped_electron_response(w, ky, p, bt, lg);
+    res.te = trapped_electron_response(w, ky, p, bt, lg, quad_scale);
 
     // Passing electrons:
     if (!p.adiabatic_pe) {
@@ -645,7 +693,7 @@ EvalResult eval_dispersion(cd w, double ky, const Params& p, const BounceTable& 
         double eta_e = (p.R_Ln > 1e-12) ? (p.R_LTe / p.R_Ln) : 0.0;
         double d_e = ky * G_geom;
         double kp_vte = kpar_R * std::sqrt(2.0 * p.mu_mass);
-        SpeciesMoments pe_raw = magnetized_2d_response(w, b_e, w_star_e, eta_e, d_e, kp_vte);
+        SpeciesMoments pe_raw = magnetized_2d_response(w, b_e, w_star_e, eta_e, d_e, kp_vte, quad_scale);
         res.pe.G0 = (1.0 - f_t) * pe_raw.G0;
         res.pe.G2 = (1.0 - f_t) * pe_raw.G2;
     }
@@ -654,9 +702,13 @@ EvalResult eval_dispersion(cd w, double ky, const Params& p, const BounceTable& 
     // Quasilinear fluxes per unit |e*phi/Te|^2 (normalized to n0*c_s*(rho_s/R0)^2 and n0*Te*c_s*(rho_s/R0)^2).
     // Since delta_n_e/n0 = (1 - G_e)*phi and delta_n_i/n0 = -tau*(1 - G_i)*phi,
     // Im(D) = -tau*Im(G_i) - Im(G_e) = (Gamma_i - Gamma_e)/ky, so Gamma_i = -ky*tau*Im(G_i) = Gamma_e identically!
-    res.Gamma_e = ky * (res.te.G0.imag() + res.pe.G0.imag());
+    res.Gamma_te = ky * res.te.G0.imag();
+    res.Gamma_pe = ky * res.pe.G0.imag();
+    res.Gamma_e = res.Gamma_te + res.Gamma_pe;
     res.Gamma_i = -ky * p.tau * res.ion.G0.imag();
-    res.Qe = ky * (res.te.G2.imag() + res.pe.G2.imag());
+    res.Qe_te = ky * res.te.G2.imag();
+    res.Qe_pe = ky * res.pe.G2.imag();
+    res.Qe = res.Qe_te + res.Qe_pe;
     res.Qi = -ky * res.ion.G2.imag();
     double gscale = std::abs(res.Gamma_e) + std::abs(res.Gamma_i);
     res.ambipolar_rel_err = (gscale > 1e-14) ? std::abs(res.Gamma_e - res.Gamma_i) / gscale : 0.0;
@@ -666,13 +718,13 @@ EvalResult eval_dispersion(cd w, double ky, const Params& p, const BounceTable& 
 // Damped complex secant/Newton root finder strictly keeping Im(w) > 0
 std::pair<bool, cd> solve_root(
     cd w0, double ky, const Params& p, const BounceTable& bt, const LorentzGrid& lg,
-    int max_it = 60, double tol = 1e-11) {
+    int max_it = 60, double tol = 1e-11, int quad_scale = 1) {
     cd w = (w0.imag() <= 1e-6) ? cd(w0.real(), 1e-4) : w0;
-    cd f = eval_dispersion(w, ky, p, bt, lg).D;
+    cd f = eval_dispersion(w, ky, p, bt, lg, quad_scale).D;
     for (int it = 0; it < max_it; ++it) {
         if (std::abs(f) < tol) return {true, w};
         cd h = 1e-6 * std::max(1.0, std::abs(w));
-        cd fp = (eval_dispersion(w + h, ky, p, bt, lg).D - f) / h;
+        cd fp = (eval_dispersion(w + h, ky, p, bt, lg, quad_scale).D - f) / h;
         if (std::abs(fp) < 1e-15) break;
         cd step = f / fp;
         double alpha = 1.0;
@@ -684,7 +736,7 @@ std::pair<bool, cd> solve_root(
                 alpha *= 0.5;
                 continue;
             }
-            cd fc = eval_dispersion(cand, ky, p, bt, lg).D;
+            cd fc = eval_dispersion(cand, ky, p, bt, lg, quad_scale).D;
             if (std::abs(fc) < std::abs(f) || std::abs(fc) < tol) {
                 wn = cand;
                 fn = fc;
@@ -711,12 +763,21 @@ struct ModeResult {
     double gamma = 0.0;
     double rel_res = 0.0;
     double Gamma_e = 0.0;
+    double Gamma_te = 0.0;
+    double Gamma_pe = 0.0;
     double Gamma_i = 0.0;
     double Qe = 0.0;
+    double Qe_te = 0.0;
+    double Qe_pe = 0.0;
     double Qi = 0.0;
+    double Qe_te_frac = 0.0;
+    double Qe_pe_frac = 0.0;
+    double Gte0_re = 0.0, Gte0_im = 0.0;
+    double Gpe0_re = 0.0, Gpe0_im = 0.0;
+    double Gi0_re = 0.0, Gi0_im = 0.0;
     double ambipolar_rel_err = 0.0;
     double qe_over_ge = 0.0;
-    double chi_ratio = 0.0; // (Qe/R_LTe) / (Qi/(tau*R_LTi)) = tau*(R_LTi/R_LTe)*(Qe/Qi)
+    double chi_ratio = 0.0; // (Qe/R_LTe) / (tau*Qi/R_LTi) = (R_LTi/(tau*R_LTe))*(Qe/Qi) -- signed!
     std::string branch;
 };
 
@@ -757,13 +818,22 @@ ModeResult find_dominant_mode(double ky, const Params& p, const BounceTable& bt,
             best.gamma = w.imag();
             best.rel_res = std::abs(ev.D) / (1.0 + p.tau);
             best.Gamma_e = ev.Gamma_e;
+            best.Gamma_te = ev.Gamma_te;
+            best.Gamma_pe = ev.Gamma_pe;
             best.Gamma_i = ev.Gamma_i;
             best.Qe = ev.Qe;
+            best.Qe_te = ev.Qe_te;
+            best.Qe_pe = ev.Qe_pe;
             best.Qi = ev.Qi;
+            best.Qe_te_frac = (std::abs(ev.Qe) > 1e-12) ? (ev.Qe_te / ev.Qe) : 0.0;
+            best.Qe_pe_frac = (std::abs(ev.Qe) > 1e-12) ? (ev.Qe_pe / ev.Qe) : 0.0;
+            best.Gte0_re = ev.te.G0.real(); best.Gte0_im = ev.te.G0.imag();
+            best.Gpe0_re = ev.pe.G0.real(); best.Gpe0_im = ev.pe.G0.imag();
+            best.Gi0_re = ev.ion.G0.real(); best.Gi0_im = ev.ion.G0.imag();
             best.ambipolar_rel_err = ev.ambipolar_rel_err;
             best.qe_over_ge = (std::abs(ev.Gamma_e) > 1e-12) ? (ev.Qe / ev.Gamma_e) : 0.0;
             best.chi_ratio = (std::abs(ev.Qi) > 1e-12 && p.R_LTe > 1e-12 && p.R_LTi > 1e-12)
-                ? (p.tau * (p.R_LTi / p.R_LTe) * (ev.Qe / ev.Qi)) : 0.0;
+                ? ((p.R_LTi / (p.tau * p.R_LTe)) * (ev.Qe / ev.Qi)) : 0.0;
             best.branch = classify_branch(ky, w.real(), p);
         }
     }
@@ -784,30 +854,53 @@ std::string fmt_f(double x, int prec = 8) {
     return oss.str();
 }
 
-// Compute Waltz quench-rule transport summary for a spectrum
+// Compute Waltz quench-rule transport summary for a spectrum, strictly separating
+// low-k (ky <= 0.85), sw-TEM (1.0 <= ky < 0.12*sqrt(mu_m)),
+// mixed TEM-ETG (0.12*sqrt(mu_m) <= ky < 0.25*sqrt(mu_m)), ETG (ky >= 0.25*sqrt(mu_m)),
+// and the combined 1.0 <= ky <= 15.0 band for transparent comparison.
 struct SpectrumSummary {
-    double gamma_max_low = 0.0;   // ky <= 0.8
+    double gamma_max_low = 0.0;       // ky <= 0.85
     double ky_max_low = 0.0;
-    double gamma_max_sw = 0.0;    // 1.0 <= ky <= 15.0
-    double ky_max_sw = 0.0;
-    double gamma_max_etg = 0.0;   // ky > 15.0
+    double gamma_max_swtem = 0.0;     // 1.0 <= ky < 0.12*sqrt(mu_m) ("sw-TEM" only)
+    double ky_max_swtem = 0.0;
+    double gamma_max_temetg = 0.0;    // 0.12*sqrt(mu_m) <= ky < 0.25*sqrt(mu_m) ("TEM-ETG" only)
+    double ky_max_temetg = 0.0;
+    double gamma_max_comb_1_15 = 0.0; // combined 1.0 <= ky <= 15.0 (sw-TEM + TEM-ETG)
+    double ky_max_comb_1_15 = 0.0;
+    double gamma_max_etg = 0.0;       // ky >= 0.25*sqrt(mu_m)
     double ky_max_etg = 0.0;
-    double gamma_ratio_sw_low = 0.0;
-    double chi_e_ml_iso_0 = 0.0;
+    double gamma_swtem_over_low = 0.0;
+    double gamma_temetg_over_low = 0.0;
+    double gamma_comb_1_15_over_low = 0.0;
+    double chi_e_ml_iso_0 = 0.0;      // combined ky <= 15.0
     double chi_i_ml_iso_0 = 0.0;
-    double chi_e_ml_iso_qE = 0.0; // at gamma_E = 1.1 * gamma_max_low
+    double chi_e_ml_iso_qE = 0.0;     // at gamma_E = 1.1 * gamma_max_low (combined ky <= 15.0)
     double chi_i_ml_iso_qE = 0.0;
-    double chi_e_aniso_qE = 0.0;  // streamer model kx = 0.5 for sw-TEM (ky >= 1)
+    double chi_e_aniso_qE = 0.0;      // streamer model kx = min(ky, 1.0) (combined ky <= 15.0)
+    double chi_e_swtem_iso_0 = 0.0;
+    double chi_i_swtem_iso_0 = 0.0;
+    double chi_e_swtem_iso_qE = 0.0;
+    double chi_i_swtem_iso_qE = 0.0;
+    double chi_e_swtem_aniso_qE = 0.0;
+    double chi_e_temetg_iso_0 = 0.0;
+    double chi_i_temetg_iso_0 = 0.0;
+    double chi_e_temetg_iso_qE = 0.0;
+    double chi_i_temetg_iso_qE = 0.0;
+    double chi_e_temetg_aniso_qE = 0.0;
     double Qe_over_Ge_low = 0.0;
-    double Qe_over_Ge_sw = 0.0;
-    double chi_ratio_sw = 0.0;
+    double Qe_over_Ge_swtem = 0.0;
+    double Qe_over_Ge_temetg = 0.0;
+    double chi_ratio_swtem = 0.0;
+    double chi_ratio_temetg = 0.0;
     double max_rel_res = 0.0;
     double max_ambi_err = 0.0;
 };
 
 SpectrumSummary summarize_spectrum(const std::vector<ModeResult>& modes, const Params& p) {
     SpectrumSummary s;
-    double w_low = 0.0, w_sw = 0.0;
+    double s_mu = std::sqrt(p.mu_mass);
+    double ky_temetg_lo = 0.12 * s_mu;
+    double ky_etg_lo = 0.25 * s_mu;
     for (const auto& m : modes) {
         if (!m.found) continue;
         s.max_rel_res = std::max(s.max_rel_res, m.rel_res);
@@ -816,42 +909,69 @@ SpectrumSummary summarize_spectrum(const std::vector<ModeResult>& modes, const P
             s.gamma_max_low = m.gamma;
             s.ky_max_low = m.ky;
             s.Qe_over_Ge_low = m.qe_over_ge;
-            w_low = m.gamma / (m.ky * m.ky);
         }
-        if (m.ky >= 1.0 && m.ky <= 15.0 && m.gamma > s.gamma_max_sw) {
-            s.gamma_max_sw = m.gamma;
-            s.ky_max_sw = m.ky;
-            s.Qe_over_Ge_sw = m.qe_over_ge;
-            s.chi_ratio_sw = m.chi_ratio;
-            w_sw = m.gamma / (m.ky * m.ky);
+        if (m.ky >= 1.0 && m.ky < ky_temetg_lo && m.gamma > s.gamma_max_swtem) {
+            s.gamma_max_swtem = m.gamma;
+            s.ky_max_swtem = m.ky;
+            s.Qe_over_Ge_swtem = m.qe_over_ge;
+            s.chi_ratio_swtem = m.chi_ratio;
         }
-        if (m.ky > 15.0 && m.gamma > s.gamma_max_etg) {
+        if (m.ky >= ky_temetg_lo && m.ky < ky_etg_lo && m.gamma > s.gamma_max_temetg) {
+            s.gamma_max_temetg = m.gamma;
+            s.ky_max_temetg = m.ky;
+            s.Qe_over_Ge_temetg = m.qe_over_ge;
+            s.chi_ratio_temetg = m.chi_ratio;
+        }
+        if (m.ky >= 1.0 && m.ky <= 15.0 && m.gamma > s.gamma_max_comb_1_15) {
+            s.gamma_max_comb_1_15 = m.gamma;
+            s.ky_max_comb_1_15 = m.ky;
+        }
+        if (m.ky >= ky_etg_lo && m.gamma > s.gamma_max_etg) {
             s.gamma_max_etg = m.gamma;
             s.ky_max_etg = m.ky;
         }
     }
-    (void)w_low; (void)w_sw;
-    s.gamma_ratio_sw_low = (s.gamma_max_low > 1e-9) ? (s.gamma_max_sw / s.gamma_max_low) : 0.0;
+    if (s.gamma_max_low > 1e-9) {
+        s.gamma_swtem_over_low = s.gamma_max_swtem / s.gamma_max_low;
+        s.gamma_temetg_over_low = s.gamma_max_temetg / s.gamma_max_low;
+        s.gamma_comb_1_15_over_low = s.gamma_max_comb_1_15 / s.gamma_max_low;
+    }
 
-    // Mixing-length quasilinear sum (isotropic kx = ky vs streamer-elongated kx = min(ky, 1.0) for weak-ZF sw-TEM)
+    // Mixing-length quasilinear sums (isotropic kx = ky vs streamer model kx = min(ky, 1.0))
+    // Effective total-energy diffusivity: chi_e = sum (gamma_net/(kx^2*ky))*(Qe/(R/L_Te)),
+    //                                     chi_i = sum (gamma_net/(kx^2*ky))*(tau*Qi/(R/L_Ti)).
     double gE_quench = 1.1 * s.gamma_max_low;
     double RLTe = p.R_LTe;
     double RLTi = p.R_LTi;
     for (const auto& m : modes) {
-        if (!m.found || m.ky > 15.0) continue; // ion/TEM band; ETG reported separately
-        double sat_iso_0 = m.gamma / (m.ky * m.ky * m.ky); // (gamma/k^2) / ky since Qe ~ ky*|phi|^2
+        if (!m.found || m.ky > 15.0) continue; // ion/TEM/TEM-ETG band; ETG reported separately
+        double sat_iso_0 = m.gamma / (m.ky * m.ky * m.ky);
         double gnet = std::max(0.0, m.gamma - gE_quench);
         double sat_iso_q = gnet / (m.ky * m.ky * m.ky);
         double kx_aniso = (m.ky >= 1.0) ? 1.0 : m.ky;
         double sat_aniso_q = gnet / (kx_aniso * kx_aniso * m.ky);
-        if (RLTe > 1e-9) {
-            s.chi_e_ml_iso_0 += sat_iso_0 * m.Qe / RLTe;
-            s.chi_e_ml_iso_qE += sat_iso_q * m.Qe / RLTe;
-            s.chi_e_aniso_qE += sat_aniso_q * m.Qe / RLTe;
-        }
-        if (RLTi > 1e-9) {
-            s.chi_i_ml_iso_0 += sat_iso_0 * p.tau * m.Qi / RLTi;
-            s.chi_i_ml_iso_qE += sat_iso_q * p.tau * m.Qi / RLTi;
+        double ce0 = (RLTe > 1e-9) ? (sat_iso_0 * m.Qe / RLTe) : 0.0;
+        double ceq = (RLTe > 1e-9) ? (sat_iso_q * m.Qe / RLTe) : 0.0;
+        double cea = (RLTe > 1e-9) ? (sat_aniso_q * m.Qe / RLTe) : 0.0;
+        double ci0 = (RLTi > 1e-9) ? (sat_iso_0 * p.tau * m.Qi / RLTi) : 0.0;
+        double ciq = (RLTi > 1e-9) ? (sat_iso_q * p.tau * m.Qi / RLTi) : 0.0;
+        s.chi_e_ml_iso_0 += ce0;
+        s.chi_e_ml_iso_qE += ceq;
+        s.chi_e_aniso_qE += cea;
+        s.chi_i_ml_iso_0 += ci0;
+        s.chi_i_ml_iso_qE += ciq;
+        if (m.ky >= 1.0 && m.ky < ky_temetg_lo) {
+            s.chi_e_swtem_iso_0 += ce0;
+            s.chi_e_swtem_iso_qE += ceq;
+            s.chi_e_swtem_aniso_qE += cea;
+            s.chi_i_swtem_iso_0 += ci0;
+            s.chi_i_swtem_iso_qE += ciq;
+        } else if (m.ky >= ky_temetg_lo && m.ky < ky_etg_lo) {
+            s.chi_e_temetg_iso_0 += ce0;
+            s.chi_e_temetg_iso_qE += ceq;
+            s.chi_e_temetg_aniso_qE += cea;
+            s.chi_i_temetg_iso_0 += ci0;
+            s.chi_i_temetg_iso_qE += ciq;
         }
     }
     return s;
@@ -864,9 +984,21 @@ void print_mode_json(const ModeResult& m, bool comma) {
               << ", \"gamma\": " << fmt(m.gamma, 10)
               << ", \"rel_res\": " << fmt(m.rel_res, 6)
               << ", \"Gamma_e\": " << fmt(m.Gamma_e, 10)
+              << ", \"Gamma_te\": " << fmt(m.Gamma_te, 10)
+              << ", \"Gamma_pe\": " << fmt(m.Gamma_pe, 10)
               << ", \"Gamma_i\": " << fmt(m.Gamma_i, 10)
               << ", \"Qe\": " << fmt(m.Qe, 10)
+              << ", \"Qe_te\": " << fmt(m.Qe_te, 10)
+              << ", \"Qe_pe\": " << fmt(m.Qe_pe, 10)
               << ", \"Qi\": " << fmt(m.Qi, 10)
+              << ", \"Qe_te_frac\": " << fmt(m.Qe_te_frac, 8)
+              << ", \"Qe_pe_frac\": " << fmt(m.Qe_pe_frac, 8)
+              << ", \"Gte0_re\": " << fmt(m.Gte0_re, 8)
+              << ", \"Gte0_im\": " << fmt(m.Gte0_im, 8)
+              << ", \"Gpe0_re\": " << fmt(m.Gpe0_re, 8)
+              << ", \"Gpe0_im\": " << fmt(m.Gpe0_im, 8)
+              << ", \"Gi0_re\": " << fmt(m.Gi0_re, 8)
+              << ", \"Gi0_im\": " << fmt(m.Gi0_im, 8)
               << ", \"ambi_err\": " << fmt(m.ambipolar_rel_err, 6)
               << ", \"Qe_over_Ge\": " << fmt(m.qe_over_ge, 8)
               << ", \"chi_e_over_chi_i\": " << fmt(m.chi_ratio, 8)
@@ -877,19 +1009,37 @@ void print_summary_json(const SpectrumSummary& s) {
     std::cout << "  \"summary\": {"
               << "\"gamma_max_low\": " << fmt(s.gamma_max_low, 8)
               << ", \"ky_max_low\": " << fmt_f(s.ky_max_low, 4)
-              << ", \"gamma_max_sw\": " << fmt(s.gamma_max_sw, 8)
-              << ", \"ky_max_sw\": " << fmt_f(s.ky_max_sw, 4)
+              << ", \"gamma_max_swtem\": " << fmt(s.gamma_max_swtem, 8)
+              << ", \"ky_max_swtem\": " << fmt_f(s.ky_max_swtem, 4)
+              << ", \"gamma_max_temetg\": " << fmt(s.gamma_max_temetg, 8)
+              << ", \"ky_max_temetg\": " << fmt_f(s.ky_max_temetg, 4)
+              << ", \"gamma_max_comb_1_15\": " << fmt(s.gamma_max_comb_1_15, 8)
+              << ", \"ky_max_comb_1_15\": " << fmt_f(s.ky_max_comb_1_15, 4)
               << ", \"gamma_max_etg\": " << fmt(s.gamma_max_etg, 8)
               << ", \"ky_max_etg\": " << fmt_f(s.ky_max_etg, 4)
-              << ", \"gamma_sw_over_low\": " << fmt(s.gamma_ratio_sw_low, 8)
+              << ", \"gamma_swtem_over_low\": " << fmt(s.gamma_swtem_over_low, 8)
+              << ", \"gamma_temetg_over_low\": " << fmt(s.gamma_temetg_over_low, 8)
+              << ", \"gamma_comb_1_15_over_low\": " << fmt(s.gamma_comb_1_15_over_low, 8)
               << ", \"chi_e_ml_iso_0\": " << fmt(s.chi_e_ml_iso_0, 8)
               << ", \"chi_i_ml_iso_0\": " << fmt(s.chi_i_ml_iso_0, 8)
               << ", \"chi_e_ml_iso_qE\": " << fmt(s.chi_e_ml_iso_qE, 8)
               << ", \"chi_i_ml_iso_qE\": " << fmt(s.chi_i_ml_iso_qE, 8)
               << ", \"chi_e_aniso_qE\": " << fmt(s.chi_e_aniso_qE, 8)
+              << ", \"chi_e_swtem_iso_0\": " << fmt(s.chi_e_swtem_iso_0, 8)
+              << ", \"chi_i_swtem_iso_0\": " << fmt(s.chi_i_swtem_iso_0, 8)
+              << ", \"chi_e_swtem_iso_qE\": " << fmt(s.chi_e_swtem_iso_qE, 8)
+              << ", \"chi_i_swtem_iso_qE\": " << fmt(s.chi_i_swtem_iso_qE, 8)
+              << ", \"chi_e_swtem_aniso_qE\": " << fmt(s.chi_e_swtem_aniso_qE, 8)
+              << ", \"chi_e_temetg_iso_0\": " << fmt(s.chi_e_temetg_iso_0, 8)
+              << ", \"chi_i_temetg_iso_0\": " << fmt(s.chi_i_temetg_iso_0, 8)
+              << ", \"chi_e_temetg_iso_qE\": " << fmt(s.chi_e_temetg_iso_qE, 8)
+              << ", \"chi_i_temetg_iso_qE\": " << fmt(s.chi_i_temetg_iso_qE, 8)
+              << ", \"chi_e_temetg_aniso_qE\": " << fmt(s.chi_e_temetg_aniso_qE, 8)
               << ", \"Qe_over_Ge_low\": " << fmt(s.Qe_over_Ge_low, 8)
-              << ", \"Qe_over_Ge_sw\": " << fmt(s.Qe_over_Ge_sw, 8)
-              << ", \"chi_ratio_sw\": " << fmt(s.chi_ratio_sw, 8)
+              << ", \"Qe_over_Ge_swtem\": " << fmt(s.Qe_over_Ge_swtem, 8)
+              << ", \"Qe_over_Ge_temetg\": " << fmt(s.Qe_over_Ge_temetg, 8)
+              << ", \"chi_ratio_swtem\": " << fmt(s.chi_ratio_swtem, 8)
+              << ", \"chi_ratio_temetg\": " << fmt(s.chi_ratio_temetg, 8)
               << ", \"max_rel_res\": " << fmt(s.max_rel_res, 6)
               << ", \"max_ambi_err\": " << fmt(s.max_ambi_err, 6)
               << "}";
@@ -1110,17 +1260,29 @@ int main() {
             std::cout << "      {\"val\": " << fmt_f(val, 4)
                       << ", \"gamma_max_low\": " << fmt(s.gamma_max_low, 7)
                       << ", \"ky_max_low\": " << fmt_f(s.ky_max_low, 3)
-                      << ", \"gamma_max_sw\": " << fmt(s.gamma_max_sw, 7)
-                      << ", \"ky_max_sw\": " << fmt_f(s.ky_max_sw, 3)
-                      << ", \"gamma_sw_over_low\": " << fmt(s.gamma_ratio_sw_low, 7)
+                      << ", \"gamma_max_swtem\": " << fmt(s.gamma_max_swtem, 7)
+                      << ", \"ky_max_swtem\": " << fmt_f(s.ky_max_swtem, 3)
+                      << ", \"gamma_max_temetg\": " << fmt(s.gamma_max_temetg, 7)
+                      << ", \"ky_max_temetg\": " << fmt_f(s.ky_max_temetg, 3)
+                      << ", \"gamma_max_comb_1_15\": " << fmt(s.gamma_max_comb_1_15, 7)
+                      << ", \"ky_max_comb_1_15\": " << fmt_f(s.ky_max_comb_1_15, 3)
+                      << ", \"gamma_swtem_over_low\": " << fmt(s.gamma_swtem_over_low, 7)
+                      << ", \"gamma_temetg_over_low\": " << fmt(s.gamma_temetg_over_low, 7)
+                      << ", \"gamma_comb_1_15_over_low\": " << fmt(s.gamma_comb_1_15_over_low, 7)
                       << ", \"chi_e_ml_iso_0\": " << fmt(s.chi_e_ml_iso_0, 7)
                       << ", \"chi_i_ml_iso_0\": " << fmt(s.chi_i_ml_iso_0, 7)
                       << ", \"chi_e_ml_iso_qE\": " << fmt(s.chi_e_ml_iso_qE, 7)
                       << ", \"chi_i_ml_iso_qE\": " << fmt(s.chi_i_ml_iso_qE, 7)
                       << ", \"chi_e_aniso_qE\": " << fmt(s.chi_e_aniso_qE, 7)
+                      << ", \"chi_e_swtem_iso_qE\": " << fmt(s.chi_e_swtem_iso_qE, 7)
+                      << ", \"chi_e_temetg_iso_qE\": " << fmt(s.chi_e_temetg_iso_qE, 7)
+                      << ", \"chi_e_swtem_aniso_qE\": " << fmt(s.chi_e_swtem_aniso_qE, 7)
+                      << ", \"chi_e_temetg_aniso_qE\": " << fmt(s.chi_e_temetg_aniso_qE, 7)
                       << ", \"Qe_over_Ge_low\": " << fmt(s.Qe_over_Ge_low, 7)
-                      << ", \"Qe_over_Ge_sw\": " << fmt(s.Qe_over_Ge_sw, 7)
-                      << ", \"chi_ratio_sw\": " << fmt(s.chi_ratio_sw, 7)
+                      << ", \"Qe_over_Ge_swtem\": " << fmt(s.Qe_over_Ge_swtem, 7)
+                      << ", \"Qe_over_Ge_temetg\": " << fmt(s.Qe_over_Ge_temetg, 7)
+                      << ", \"chi_ratio_swtem\": " << fmt(s.chi_ratio_swtem, 7)
+                      << ", \"chi_ratio_temetg\": " << fmt(s.chi_ratio_temetg, 7)
                       << ", \"max_ambi_err\": " << fmt(s.max_ambi_err, 5)
                       << ", \"max_rel_res\": " << fmt(s.max_rel_res, 5)
                       << "}" << (iv + 1 < specs[is].vals.size() ? "," : "") << "\n";
@@ -1129,40 +1291,208 @@ int main() {
     }
     std::cout << "  },\n";
 
-    // 7. Single-point Waltz quench-rule curve across gamma_E / gamma_max_low in [0, 5] for baseline_itg_tem_etg
+    // 7. Single-point Waltz quench-rule curve across gamma_E / gamma_max_low in [0, 12]
+    //    for baseline_itg_tem_etg, separating low-k, sw-TEM, TEM-ETG, combined <= 15, and ETG,
+    //    retaining signed ion flux & ratio, and reporting both effective total-energy and
+    //    conductive (3/2 and 5/2 convective-subtracted) diffusivities.
     std::vector<ModeResult> mix_modes;
     for (double ky : {0.10, 0.15, 0.22, 0.30, 0.45, 0.60, 0.80, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 14.0, 20.0, 30.0, 45.0}) {
         mix_modes.push_back(find_dominant_mode(ky, base_mix, bt, lg));
     }
     auto mix_sum = summarize_spectrum(mix_modes, base_mix);
+    double ky_temetg_lo = 0.12 * std::sqrt(base_mix.mu_mass);
+    double ky_etg_lo = 0.25 * std::sqrt(base_mix.mu_mass);
+    auto eval_quench_ci = [&](double ratio) {
+        double gE = ratio * mix_sum.gamma_max_low;
+        double ci = 0.0;
+        for (const auto& m : mix_modes) {
+            if (m.found && m.ky <= 15.0) {
+                ci += (std::max(0.0, m.gamma - gE) / (m.ky * m.ky * m.ky)) * base_mix.tau * m.Qi / base_mix.R_LTi;
+            }
+        }
+        return ci;
+    };
+    double lo_s = 0.75, hi_s = 1.0;
+    for (int it = 0; it < 50; ++it) {
+        double mid = 0.5 * (lo_s + hi_s);
+        if (eval_quench_ci(mid) > 0.0) lo_s = mid; else hi_s = mid;
+    }
+    double gE_star_ratio = 0.5 * (lo_s + hi_s);
+    double ce_at_star = 0.0;
+    for (const auto& m : mix_modes) {
+        if (m.found && m.ky <= 15.0) {
+            double gnet = std::max(0.0, m.gamma - gE_star_ratio * mix_sum.gamma_max_low);
+            ce_at_star += (gnet / (m.ky * m.ky * m.ky)) * m.Qe / base_mix.R_LTe;
+        }
+    }
+    // Precompute gE = 0 baselines for explicit retention fractions
+    double ce_aniso_comb_0 = 0.0, ce_aniso_swtem_0 = 0.0, ce_aniso_temetg_0 = 0.0;
+    double ce_aniso_low_plus_swtem_0 = 0.0;
+    for (const auto& m : mix_modes) {
+        if (!m.found || m.ky > 15.0) continue;
+        double kx = (m.ky >= 1.0) ? 1.0 : m.ky;
+        double val = (m.gamma / (kx * kx * m.ky)) * m.Qe / base_mix.R_LTe;
+        ce_aniso_comb_0 += val;
+        if (m.ky < 1.0) ce_aniso_low_plus_swtem_0 += val;
+        else if (m.ky < ky_temetg_lo) { ce_aniso_swtem_0 += val; ce_aniso_low_plus_swtem_0 += val; }
+        else if (m.ky < ky_etg_lo) ce_aniso_temetg_0 += val;
+    }
+    std::cout << "  \"waltz_quench_meta\": {\"gE_star_over_gITG\": " << fmt(gE_star_ratio, 10)
+              << ", \"chi_e_iso_at_gE_star\": " << fmt(ce_at_star, 8)
+              << ", \"chi_e_aniso_comb_0\": " << fmt(ce_aniso_comb_0, 8)
+              << ", \"chi_e_aniso_swtem_0\": " << fmt(ce_aniso_swtem_0, 8)
+              << ", \"chi_e_aniso_temetg_0\": " << fmt(ce_aniso_temetg_0, 8)
+              << ", \"chi_e_aniso_low_plus_swtem_0\": " << fmt(ce_aniso_low_plus_swtem_0, 8)
+              << ", \"kx_model\": \"min(ky, 1.0)\""
+              << ", \"applied_shear_model\": \"Waltz quench rule gamma_net = max(0, gamma - gamma_E)\""
+              << ", \"discrete_ky_grid\": \"0.10..14.0 (sw-TEM: 1.0..6.0; TEM-ETG: 8.0,10.0,14.0; ETG: 20,30,45)\"},\n";
+
     std::cout << "  \"waltz_quench_curve\": [\n";
-    std::vector<double> gE_ratios = {0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 5.0, 8.0, 12.0};
+    std::vector<double> gE_ratios = {0.0, 0.25, 0.5, 0.75, 0.90, 0.95, 0.99, 1.0, 1.1, 1.25, 1.5, 2.0, 3.0, 5.0, 8.0, 12.0};
     for (size_t ig = 0; ig < gE_ratios.size(); ++ig) {
         double gE = gE_ratios[ig] * mix_sum.gamma_max_low;
-        double ce_iso = 0.0, ci_iso = 0.0, ce_aniso = 0.0, ce_etg = 0.0;
+        double ce_iso = 0.0, ci_iso = 0.0, ce_aniso = 0.0, ce_etg = 0.0, ci_etg = 0.0;
+        double ce_sw = 0.0, ci_sw = 0.0, cea_sw = 0.0;
+        double ce_te = 0.0, ci_te = 0.0, cea_te = 0.0;
+        double ce_c32 = 0.0, ci_c32 = 0.0, ce_c52 = 0.0, ci_c52 = 0.0;
         for (const auto& m : mix_modes) {
             if (!m.found) continue;
             double gnet = std::max(0.0, m.gamma - gE);
+            double si = gnet / (m.ky * m.ky * m.ky);
             if (m.ky <= 15.0) {
-                ce_iso += (gnet / (m.ky * m.ky * m.ky)) * m.Qe / base_mix.R_LTe;
-                ci_iso += (gnet / (m.ky * m.ky * m.ky)) * base_mix.tau * m.Qi / base_mix.R_LTi;
+                double ce = si * m.Qe / base_mix.R_LTe;
+                double ci = si * base_mix.tau * m.Qi / base_mix.R_LTi;
                 double kx = (m.ky >= 1.0) ? 1.0 : m.ky;
-                ce_aniso += (gnet / (kx * kx * m.ky)) * m.Qe / base_mix.R_LTe;
+                double cea = (gnet / (kx * kx * m.ky)) * m.Qe / base_mix.R_LTe;
+                ce_iso += ce;
+                ci_iso += ci;
+                ce_aniso += cea;
+                ce_c32 += si * (m.Qe - 1.5 * m.Gamma_e) / base_mix.R_LTe;
+                ci_c32 += si * base_mix.tau * (m.Qi - 1.5 * m.Gamma_i / base_mix.tau) / base_mix.R_LTi;
+                ce_c52 += si * (m.Qe - 2.5 * m.Gamma_e) / base_mix.R_LTe;
+                ci_c52 += si * base_mix.tau * (m.Qi - 2.5 * m.Gamma_i / base_mix.tau) / base_mix.R_LTi;
+                if (m.ky >= 1.0 && m.ky < ky_temetg_lo) {
+                    ce_sw += ce; ci_sw += ci; cea_sw += cea;
+                } else if (m.ky >= ky_temetg_lo && m.ky < ky_etg_lo) {
+                    ce_te += ce; ci_te += ci; cea_te += cea;
+                }
             } else {
-                // ETG streamer scaling (kx ~ 0.1*ky or ky_etg_ref)
-                ce_etg += (gnet / (m.ky * m.ky * m.ky)) * m.Qe / base_mix.R_LTe;
+                ce_etg += si * m.Qe / base_mix.R_LTe;
+                ci_etg += si * base_mix.tau * m.Qi / base_mix.R_LTi;
             }
         }
+        auto sratio = [](double num, double den) -> double {
+            return (std::abs(den) > 1e-12) ? (num / den) : 0.0;
+        };
         std::cout << "    {\"gE_over_gITG\": " << fmt_f(gE_ratios[ig], 3)
                   << ", \"gE\": " << fmt(gE, 7)
                   << ", \"chi_e_iso\": " << fmt(ce_iso, 7)
                   << ", \"chi_i_iso\": " << fmt(ci_iso, 7)
                   << ", \"chi_e_aniso\": " << fmt(ce_aniso, 7)
+                  << ", \"chi_e_over_chi_i_iso\": " << fmt(sratio(ce_iso, ci_iso), 7)
+                  << ", \"chi_e_swtem_iso\": " << fmt(ce_sw, 7)
+                  << ", \"chi_i_swtem_iso\": " << fmt(ci_sw, 7)
+                  << ", \"chi_e_swtem_aniso\": " << fmt(cea_sw, 7)
+                  << ", \"chi_e_over_chi_i_swtem_iso\": " << fmt(sratio(ce_sw, ci_sw), 7)
+                  << ", \"chi_e_temetg_iso\": " << fmt(ce_te, 7)
+                  << ", \"chi_i_temetg_iso\": " << fmt(ci_te, 7)
+                  << ", \"chi_e_temetg_aniso\": " << fmt(cea_te, 7)
+                  << ", \"chi_e_over_chi_i_temetg_iso\": " << fmt(sratio(ce_te, ci_te), 7)
+                  << ", \"chi_e_cond32_iso\": " << fmt(ce_c32, 7)
+                  << ", \"chi_i_cond32_iso\": " << fmt(ci_c32, 7)
+                  << ", \"chi_e_over_chi_i_cond32_iso\": " << fmt(sratio(ce_c32, ci_c32), 7)
+                  << ", \"chi_e_cond52_iso\": " << fmt(ce_c52, 7)
+                  << ", \"chi_i_cond52_iso\": " << fmt(ci_c52, 7)
+                  << ", \"chi_e_over_chi_i_cond52_iso\": " << fmt(sratio(ce_c52, ci_c52), 7)
                   << ", \"chi_e_etg_iso\": " << fmt(ce_etg, 7)
-                  << ", \"chi_e_over_chi_i_iso\": " << fmt((ci_iso > 1e-12) ? ce_iso / ci_iso : 0.0, 7) << "}"
+                  << ", \"chi_i_etg_iso\": " << fmt(ci_etg, 7)
+                  << ", \"ret_aniso_comb\": " << fmt(sratio(ce_aniso, ce_aniso_comb_0), 7)
+                  << ", \"ret_aniso_swtem_only\": " << fmt(sratio(cea_sw, ce_aniso_swtem_0), 7)
+                  << ", \"ret_aniso_swtem_vs_low_plus_swtem\": " << fmt(sratio(cea_sw, ce_aniso_low_plus_swtem_0), 7)
+                  << ", \"ret_aniso_temetg_only\": " << fmt(sratio(cea_te, ce_aniso_temetg_0), 7)
+                  << "}"
                   << (ig + 1 < gE_ratios.size() ? "," : "") << "\n";
     }
     std::cout << "  ],\n";
+
+    // 7b. Trapped vs passing electron ablation (full vs adiabatic_pe vs disable_te vs pure_te)
+    auto emit_ablation = [&](const std::string& label, const Params& pbase, bool comma) {
+        std::cout << "    \"" << label << "\": [\n";
+        std::vector<double> akys = {1.0, 2.0, 4.0, 6.0, 8.0, 10.0, 14.0, 20.0, 30.0};
+        for (size_t i = 0; i < akys.size(); ++i) {
+            double ky = akys[i];
+            auto mf = find_dominant_mode(ky, pbase, bt, lg);
+            Params p_ape = pbase; p_ape.adiabatic_pe = true;
+            auto ma = find_dominant_mode(ky, p_ape, bt, lg);
+            Params p_nte = pbase; p_nte.disable_te = true;
+            auto mn = find_dominant_mode(ky, p_nte, bt, lg);
+            Params p_pte = pbase; p_pte.adiabatic_pe = true; p_pte.adiabatic_ions = true;
+            auto mp = find_dominant_mode(ky, p_pte, bt, lg);
+            std::cout << "      {\"ky\": " << fmt_f(ky, 2)
+                      << ", \"branch\": \"" << mf.branch << "\""
+                      << ", \"full_wr\": " << fmt(mf.wr, 8) << ", \"full_gamma\": " << fmt(mf.gamma, 8)
+                      << ", \"adiabPE_wr\": " << fmt(ma.found ? ma.wr : 0.0, 8) << ", \"adiabPE_gamma\": " << fmt(ma.found ? ma.gamma : 0.0, 8)
+                      << ", \"noTE_wr\": " << fmt(mn.found ? mn.wr : 0.0, 8) << ", \"noTE_gamma\": " << fmt(mn.found ? mn.gamma : 0.0, 8)
+                      << ", \"pureTE_wr\": " << fmt(mp.found ? mp.wr : 0.0, 8) << ", \"pureTE_gamma\": " << fmt(mp.found ? mp.gamma : 0.0, 8)
+                      << ", \"Qe_te\": " << fmt(mf.Qe_te, 8) << ", \"Qe_pe\": " << fmt(mf.Qe_pe, 8)
+                      << ", \"Qe_te_frac\": " << fmt(mf.Qe_te_frac, 7) << ", \"Qe_pe_frac\": " << fmt(mf.Qe_pe_frac, 7)
+                      << ", \"Gamma_te\": " << fmt(mf.Gamma_te, 8) << ", \"Gamma_pe\": " << fmt(mf.Gamma_pe, 8)
+                      << "}" << (i + 1 < akys.size() ? "," : "") << "\n";
+        }
+        std::cout << "    ]" << (comma ? "," : "") << "\n";
+    };
+    std::cout << "  \"mode_response_ablation\": {\n";
+    emit_ablation("baseline_itg_tem_etg", base_mix, true);
+    emit_ablation("baseline_ctem_etai0", base_tem, false);
+    std::cout << "  },\n";
+
+    // 7c. Magnetic shear s_hat = 2.5 low-ky multi-seed + quadrature-doubling audit
+    {
+        Params ps = sw_base;
+        ps.s_hat = 2.5;
+        cd w_cand(-1.247636, 0.000653);
+        auto ev1 = eval_dispersion(w_cand, 0.25, ps, bt, lg, 1);
+        auto ev2 = eval_dispersion(w_cand, 0.25, ps, bt, lg, 2);
+        auto ev4 = eval_dispersion(w_cand, 0.25, ps, bt, lg, 4);
+        double rel1 = std::abs(ev1.D) / (1.0 + ps.tau);
+        double rel2 = std::abs(ev2.D) / (1.0 + ps.tau);
+        double rel4 = std::abs(ev4.D) / (1.0 + ps.tau);
+        // Check dense 17 x 6 = 102 seed scan across low ky with graded v_perp quadrature
+        std::vector<double> shat_kys = {0.15, 0.25, 0.35, 0.50, 0.70, 0.85};
+        std::vector<double> wr_fs = {-3.0, -2.0, -1.5, -1.0, -0.6, -0.35, -0.2, -0.1, -0.05, 0.02, 0.08, 0.15, 0.3, 0.5, 0.8, 1.2, 2.0};
+        std::vector<double> gi_fs = {0.0005, 0.005, 0.03, 0.10, 0.25, 0.50};
+        int total_low_roots = 0;
+        std::cout << "  \"shat25_audit\": {\n";
+        std::cout << "    \"candidate_ky025_w\": {\"wr\": " << fmt(w_cand.real(), 8) << ", \"gamma\": " << fmt(w_cand.imag(), 8)
+                  << ", \"graded_qs1_rel_res\": " << fmt(rel1, 8)
+                  << ", \"graded_qs2_rel_res\": " << fmt(rel2, 8)
+                  << ", \"graded_qs4_rel_res\": " << fmt(rel4, 8)
+                  << ", \"ion_G0_qs1_re\": " << fmt(ev1.ion.G0.real(), 10) << ", \"ion_G0_qs1_im\": " << fmt(ev1.ion.G0.imag(), 10)
+                  << ", \"ion_G0_qs4_re\": " << fmt(ev4.ion.G0.real(), 10) << ", \"ion_G0_qs4_im\": " << fmt(ev4.ion.G0.imag(), 10)
+                  << "},\n";
+        std::cout << "    \"n_seeds_per_ky\": " << (wr_fs.size() * gi_fs.size()) << ",\n";
+        std::cout << "    \"low_ky_scan\": [\n";
+        for (size_t ik = 0; ik < shat_kys.size(); ++ik) {
+            double ky = shat_kys[ik];
+            double scale = ky * std::max({1.0, ps.R_Ln, ps.R_LTe, ps.R_LTi});
+            int nfound = 0;
+            for (double wrf : wr_fs) {
+                for (double gif : gi_fs) {
+                    auto [ok, w] = solve_root(cd(wrf * scale, gif * scale), ky, ps, bt, lg, 60, 1e-11, 1);
+                    if (!ok || !std::isfinite(w.real()) || !std::isfinite(w.imag()) || w.imag() <= 1e-5) continue;
+                    // Verify root survives quadrature doubling!
+                    auto evc = eval_dispersion(w, ky, ps, bt, lg, 2);
+                    if (std::abs(evc.D) / (1.0 + ps.tau) < 1e-5) {
+                        ++nfound;
+                    }
+                }
+            }
+            total_low_roots += nfound;
+            std::cout << "      {\"ky\": " << fmt_f(ky, 2) << ", \"converged_roots_quad2x\": " << nfound << "}"
+                      << (ik + 1 < shat_kys.size() ? "," : "") << "\n";
+        }
+        std::cout << "    ],\n    \"total_low_ky_roots_found\": " << total_low_roots << "\n  },\n";
+    }
 
     // 8. Check passing-electron transit cutoff & collisionality decoupling across ky for base_tem (nu=0.5)
     Params dec = base_tem; dec.nu_eff = 0.5; dec.te_mode = 2;
